@@ -162,13 +162,19 @@ def test_api_dependency_returns_429(monkeypatch):
 
 
 def test_ai_endpoints_carry_the_limit():
-    import main
+    import inspect
 
+    from routers import issues, repos
+
+    # Walk each router's own routes and read the endpoints' declared Depends() defaults:
+    # newer FastAPI no longer copies included routes into app.routes.
     limited = set()
-    for route in main.app.routes:
-        for dep in getattr(getattr(route, "dependant", None), "dependencies", []):
-            if getattr(dep.call, "__qualname__", "").startswith("rate_limited"):
-                limited.add((route.path, tuple(sorted(route.methods))))
+    for prefix, router in (("/api/issues", issues.router), ("/api/repos", repos.router)):
+        for route in router.routes:
+            for param in inspect.signature(route.endpoint).parameters.values():
+                dependency = getattr(param.default, "dependency", None)
+                if getattr(dependency, "__qualname__", "").startswith("rate_limited"):
+                    limited.add((prefix + route.path, tuple(sorted(route.methods))))
     assert ("/api/issues/{issue_id}/fix", ("POST",)) in limited
     assert ("/api/issues/{issue_id}/analyze-dismiss", ("POST",)) in limited
     assert ("/api/repos/{repository_id}/bulk-fix-generate", ("POST",)) in limited
