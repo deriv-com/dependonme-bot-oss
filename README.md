@@ -10,6 +10,12 @@ repository or how to fix the problem. DependOnMe finds the owner, messages them 
 them a ready-made fix. A person reviews every fix and decides whether to commit it, open a pull
 request or merge it.
 
+> **About this repository.** This is the open-source edition of DependOnMe. It began as an
+> internal tool used in production, and was copied here with its organisation-specific
+> configuration, integrations and deployment files removed. Everything that was hard-coded for one
+> company (GitHub orgs, Slack workspace, LLM gateway, hosting) is now a setting, so any team can
+> run it with its own GitHub, Slack and AI model.
+
 ## Features
 
 | Component | What it does |
