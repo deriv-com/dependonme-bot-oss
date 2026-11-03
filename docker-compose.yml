@@ -1,0 +1,33 @@
+# Local development: backend on :8000, frontend on :4321.
+# Copy .env.example to .env first; the backend reads every setting from it.
+services:
+  backend:
+    build: ./backend
+    container_name: dependonme-backend
+    env_file: .env
+    environment:
+      FRONTEND_URL: http://localhost:4321
+      BACKEND_URL: http://localhost:8000
+      CORS_ORIGINS: http://localhost:4321,http://127.0.0.1:4321
+      DEBUG: "true"
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend:/app
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.dev
+    container_name: dependonme-frontend
+    environment:
+      VITE_API_URL: http://localhost:8000
+    ports:
+      - "4321:4321"
+    depends_on:
+      - backend
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    command: npm run dev -- --host --port 4321

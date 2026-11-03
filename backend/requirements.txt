@@ -1,0 +1,26 @@
+# Core framework
+fastapi>=0.111.0
+uvicorn[standard]>=0.30.0
+pydantic>=2.7.0
+pydantic-settings>=2.7.0
+
+# HTTP client
+httpx>=0.27.0
+
+# Authentication
+PyJWT>=2.8.0
+cryptography>=42.0.0
+
+# AI (any OpenAI-compatible API)
+openai>=1.30.0
+
+# Slack agent (Socket Mode worker)
+slack-bolt>=1.21.0
+aiohttp>=3.9.0
+
+# Google Cloud Storage
+google-cloud-storage>=2.10.0
+google-auth>=2.23.0
+
+# Dev tools (optional)
+python-dotenv>=1.0.0

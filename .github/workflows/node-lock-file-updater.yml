@@ -1,0 +1,259 @@
+# Node.js (npm / yarn / pnpm) lockfile regeneration on a DependOnMe fix branch.
+# Go: see go-lock-file-updater.yml.
+#
+# Security notes:
+# - The token that pushes to target repositories comes only from the repository secret
+#   DEPENDONME_TARGET_GITHUB_TOKEN. Workflow inputs are visible to anyone who can read this
+#   repository's runs, so a token is never passed as an input.
+# - Inputs reach the shell only through environment variables, and are validated first.
+# - Installs run without lifecycle scripts, so dependency code never runs next to the token.
+# - Run this workflow from a private repository: run logs name the target repositories.
+name: Node lock file updater
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_repo:
+        description: "Target repository (owner/repo)"
+        required: true
+        type: string
+      branch:
+        description: "Branch to update (e.g. dependonme/fix-abc12345)"
+        required: true
+        type: string
+      default_branch:
+        description: "Branch to compare package.json against. Leave empty to auto-detect (origin/HEAD, then main, then master)."
+        required: false
+        default: ""
+        type: string
+      package_json_path:
+        description: "Path to package.json relative to repo root (e.g. package.json or apps/web/package.json)"
+        required: true
+        type: string
+      package_manager:
+        description: "Package manager to use"
+        required: true
+        type: choice
+        options:
+          - npm
+          - yarn
+          - pnpm
+      node_version:
+        description: "Node.js version to use (default: 20)"
+        required: false
+        default: "20"
+        type: string
+      pnpm_version:
+        description: "pnpm version for pnpm only (e.g. 9 or 9.15.4). If empty, reads \"packageManager\" (pnpm@x.y.z) next to package_json_path; if missing, defaults to 9. Ignored when the root package.json declares pnpm in \"packageManager\"."
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  update-lock-file:
+    runs-on: ubuntu-latest
+    env:
+      TARGET_REPO: ${{ inputs.target_repo }}
+      BRANCH: ${{ inputs.branch }}
+      INPUT_DEFAULT_BRANCH: ${{ inputs.default_branch }}
+      PACKAGE_JSON_PATH: ${{ inputs.package_json_path }}
+      PACKAGE_MANAGER: ${{ inputs.package_manager }}
+      NODE_VERSION_INPUT: ${{ inputs.node_version }}
+      PNPM_VERSION_INPUT: ${{ inputs.pnpm_version }}
+
+    steps:
+      - name: Validate inputs
+        env:
+          HAS_TOKEN: ${{ secrets.DEPENDONME_TARGET_GITHUB_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          [ "$HAS_TOKEN" = "true" ] || fail "Set the repository secret DEPENDONME_TARGET_GITHUB_TOKEN."
+          [[ "$TARGET_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || fail "target_repo must be owner/repo."
+          [[ "$BRANCH" =~ ^[A-Za-z0-9/_.-]+$ ]] || fail "Invalid branch name."
+          [[ -z "$INPUT_DEFAULT_BRANCH" || "$INPUT_DEFAULT_BRANCH" =~ ^[A-Za-z0-9/_.-]+$ ]] || fail "Invalid default_branch."
+          [[ "$PACKAGE_JSON_PATH" =~ ^([A-Za-z0-9_.@-]+/)*package\.json$ ]] || fail "package_json_path must be a relative path ending in package.json."
+          [[ "$PACKAGE_JSON_PATH" != *..* ]] || fail "package_json_path must not contain '..'."
+          [[ "$PACKAGE_MANAGER" =~ ^(npm|yarn|pnpm)$ ]] || fail "Invalid package_manager."
+          [[ "$NODE_VERSION_INPUT" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] || fail "Invalid node_version."
+          [[ -z "$PNPM_VERSION_INPUT" || "$PNPM_VERSION_INPUT" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] || fail "Invalid pnpm_version."
+          echo "Inputs validated"
+
+      - name: Checkout target repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ inputs.target_repo }}
+          ref: ${{ inputs.branch }}
+          token: ${{ secrets.DEPENDONME_TARGET_GITHUB_TOKEN }}
+          # The token is configured again only for the push step.
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Resolve and fetch default branch for comparison
+        id: resolve-default-branch
+        env:
+          TOKEN: ${{ secrets.DEPENDONME_TARGET_GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          auth=(-c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)")
+          if [ -n "$INPUT_DEFAULT_BRANCH" ]; then
+            DEFAULT_BRANCH="$INPUT_DEFAULT_BRANCH"
+            echo "Using workflow input default_branch: $DEFAULT_BRANCH"
+          else
+            DEFAULT_BRANCH=$(git "${auth[@]}" ls-remote --symref origin HEAD 2>/dev/null | awk '/^ref:/ { r=$2; sub("refs/heads/", "", r); print r; exit }' || true)
+            if [ -z "$DEFAULT_BRANCH" ]; then
+              for try in main master; do
+                if git "${auth[@]}" ls-remote --heads origin "$try" 2>/dev/null | grep -q .; then
+                  DEFAULT_BRANCH=$try
+                  break
+                fi
+              done
+            fi
+          fi
+          [[ "${DEFAULT_BRANCH:-}" =~ ^[A-Za-z0-9/_.-]+$ ]] || { echo "::error::Could not resolve the default branch."; exit 1; }
+          echo "Default branch: $DEFAULT_BRANCH"
+          echo "default_branch=$DEFAULT_BRANCH" >> "$GITHUB_OUTPUT"
+          git "${auth[@]}" fetch origin "$DEFAULT_BRANCH" --depth=1
+
+      - name: Check if package.json changed (skip lock update if unchanged)
+        id: check-package-json
+        env:
+          DEFAULT_BRANCH: ${{ steps.resolve-default-branch.outputs.default_branch }}
+        run: |
+          if git diff "origin/$DEFAULT_BRANCH" -- "$PACKAGE_JSON_PATH" | grep -q .; then
+            echo "package_json_changed=true" >> "$GITHUB_OUTPUT"
+            echo "package.json differs from $DEFAULT_BRANCH; updating the lock file"
+          else
+            echo "package_json_changed=false" >> "$GITHUB_OUTPUT"
+            echo "package.json matches $DEFAULT_BRANCH; skipping"
+          fi
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      # pnpm/action-setup errors if both "version" and a root package.json "packageManager" (pnpm@…)
+      # are set, so omit "version" when the root declares pnpm.
+      - name: Resolve pnpm version
+        id: pnpm-version
+        if: inputs.package_manager == 'pnpm'
+        run: |
+          set -euo pipefail
+          echo "pnpm_from_root=false" >> "$GITHUB_OUTPUT"
+          if [ -f package.json ]; then
+            case "$(jq -r '.packageManager // empty' package.json)" in
+              pnpm@*)
+                echo "pnpm_from_root=true" >> "$GITHUB_OUTPUT"
+                echo "Root package.json declares pnpm; using it"
+                exit 0
+                ;;
+            esac
+          fi
+          VER="$PNPM_VERSION_INPUT"
+          if [ -z "$VER" ] && [ -f "$PACKAGE_JSON_PATH" ]; then
+            PM=$(jq -r '.packageManager // empty' "$PACKAGE_JSON_PATH")
+            case "$PM" in
+              pnpm@*) VER="${PM#pnpm@}"; VER="${VER%%+*}" ;;
+            esac
+          fi
+          [[ "$VER" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] || VER=9
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "pnpm version: $VER"
+
+      - name: Set up pnpm (root packageManager)
+        if: inputs.package_manager == 'pnpm' && steps.pnpm-version.outputs.pnpm_from_root == 'true'
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+        with:
+          run_install: false
+
+      - name: Set up pnpm (explicit version)
+        if: inputs.package_manager == 'pnpm' && steps.pnpm-version.outputs.pnpm_from_root != 'true'
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+        with:
+          version: ${{ steps.pnpm-version.outputs.version }}
+          run_install: false
+
+      - name: Detect working directory
+        id: workdir
+        run: |
+          WORKDIR=$(dirname "$PACKAGE_JSON_PATH")
+          echo "workdir=$WORKDIR" >> "$GITHUB_OUTPUT"
+          echo "Working directory: $WORKDIR"
+
+      # No lifecycle scripts: dependency code must not run in this job.
+      - name: Update lock file (npm)
+        if: steps.check-package-json.outputs.package_json_changed == 'true' && inputs.package_manager == 'npm'
+        working-directory: ${{ steps.workdir.outputs.workdir }}
+        run: npm install --package-lock-only --ignore-scripts --legacy-peer-deps
+
+      - name: Update lock file (yarn)
+        if: steps.check-package-json.outputs.package_json_changed == 'true' && inputs.package_manager == 'yarn'
+        working-directory: ${{ steps.workdir.outputs.workdir }}
+        env:
+          # Yarn 2+ reads this; Yarn 1 uses --ignore-scripts.
+          YARN_ENABLE_SCRIPTS: "false"
+        run: |
+          set -euo pipefail
+          if yarn --version | grep -q '^1\.'; then
+            yarn install --frozen-lockfile=false --ignore-scripts
+          else
+            yarn install --mode=update-lockfile
+          fi
+
+      - name: Update lock file (pnpm)
+        if: steps.check-package-json.outputs.package_json_changed == 'true' && inputs.package_manager == 'pnpm'
+        working-directory: ${{ steps.workdir.outputs.workdir }}
+        run: pnpm install --lockfile-only --no-frozen-lockfile --ignore-scripts
+
+      - name: Discard metadata-only lock file changes
+        id: lock-changes
+        if: steps.check-package-json.outputs.package_json_changed == 'true'
+        working-directory: ${{ steps.workdir.outputs.workdir }}
+        run: |
+          set -euo pipefail
+          # Revert a lock file whose diff only touches the root name/version (first 25 lines).
+          for LOCK in package-lock.json yarn.lock pnpm-lock.yaml; do
+            [ -f "$LOCK" ] || continue
+            git diff --quiet -- "$LOCK" && continue
+            ONLY_TOP=true
+            while IFS= read -r START; do
+              if [ "$START" -gt 25 ]; then ONLY_TOP=false; break; fi
+            done < <(git diff -- "$LOCK" | sed -n 's/^@@ -\([0-9]*\),.*/\1/p')
+            if [ "$ONLY_TOP" = true ] && [ "$(git diff -- "$LOCK" | wc -l)" -lt 40 ]; then
+              echo "Reverting $LOCK: only the root name/version changed"
+              git checkout -- "$LOCK"
+            fi
+          done
+          if git diff --name-only -- . | grep -qE '(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml)$'; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "No lock file changes to commit"
+          fi
+
+      - name: Commit and push lock file update
+        if: steps.lock-changes.outputs.changed == 'true'
+        env:
+          TOKEN: ${{ secrets.DEPENDONME_TARGET_GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config user.name "dependonme-bot[bot]"
+          git config user.email "dependonme-bot[bot]@users.noreply.github.com"
+          # Stage only lock files.
+          git diff --name-only -z | grep -zE '(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml)$' | xargs -0 git add --
+          git commit -m "chore(deps): update lock file after dependency fix" \
+            -m "Regenerated by DependOnMe after a package.json update." \
+            -m "Branch: $BRANCH" -m "Package manager: $PACKAGE_MANAGER"
+          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" \
+            push origin "HEAD:refs/heads/$BRANCH"
+          echo "Lock file pushed to $BRANCH"
+          {
+            echo "### Lock file updated"
+            echo "- Repository: \`$TARGET_REPO\`"
+            echo "- Branch: \`$BRANCH\`"
+            echo "- Package manager: \`$PACKAGE_MANAGER\`"
+          } >> "$GITHUB_STEP_SUMMARY"

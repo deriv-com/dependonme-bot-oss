@@ -1,0 +1,19 @@
+<svg width="32" height="32" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="circleGradient" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#818CF8"/>
+      <stop offset="50%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#4338CA"/>
+    </linearGradient>
+  </defs>
+  
+  <!-- Circle background -->
+  <circle cx="16" cy="16" r="15" fill="url(#circleGradient)"/>
+  
+  <!-- Stylized D -->
+  <path d="M10 8H17C22 8 26 12 26 16C26 20 22 24 17 24H10V8Z" fill="white" opacity="0.95"/>
+  <path d="M13 11H17C20.5 11 23 13.5 23 16C23 18.5 20.5 21 17 21H13V11Z" fill="url(#circleGradient)"/>
+  
+  <!-- Speed slash through D -->
+  <path d="M22 5L10 27" stroke="white" stroke-width="3" stroke-linecap="round"/>
+</svg>

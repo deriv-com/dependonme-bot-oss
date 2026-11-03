@@ -1,0 +1,71 @@
+# Slack app manifest for DependOnMe.
+#
+# Create the app: api.slack.com/apps → Create New App → From an app manifest → paste this file.
+# Replace https://dependonme.example.com with your BACKEND_URL, and the names with your BOT_NAME.
+#
+# After creating it:
+#   1. Install to Workspace → copy the Bot User OAuth Token (xoxb-…) → SLACK_BOT_TOKEN
+#   2. Basic Information → App-Level Tokens → generate one with connections:write → SLACK_APP_TOKEN
+#      (turns on the Slack agent over Socket Mode; no public Request URL is needed)
+#   3. Basic Information → App Credentials → SLACK_CLIENT_ID, SLACK_CLIENT_SECRET,
+#      SLACK_SIGNING_SECRET (used when people link their Slack account in the web app)
+#   4. Agents & AI Apps: confirm "Agent experience" is on (set by assistant_view below).
+#
+# Use a separate app for local development: Slack spreads Socket Mode events across every open
+# connection of one app, so a laptop using the production tokens would take real traffic.
+
+display_information:
+  name: DependOnMe
+  description: Security alerts, AI fixes and follow-up for your GitHub repositories
+  background_color: "#1e293b"
+
+features:
+  bot_user:
+    display_name: dependonme
+    always_online: true
+  app_home:
+    messages_tab_enabled: true
+    messages_tab_read_only_enabled: false
+  assistant_view:
+    assistant_description: >-
+      Answers questions about your repositories' security alerts, writes fixes for a
+      maintainer to review, and follows up on stale repositories.
+
+oauth_config:
+  redirect_urls:
+    - https://dependonme.example.com/api/auth/slack/callback
+  scopes:
+    bot:
+      - app_mentions:read
+      - assistant:write
+      # Resolve channel names in *_CHANNEL settings to IDs
+      - channels:read
+      - groups:read
+      # Thread context and follow-up replies in threads the bot takes part in
+      - channels:history
+      - groups:history
+      - im:history
+      - chat:write
+      - im:write
+      # Emoji acknowledgements for messages that mention the bot without asking it anything
+      - reactions:read
+      - reactions:write
+      # Workspace roster and GitHub-to-Slack matching by email
+      - users:read
+      - users:read.email
+
+settings:
+  event_subscriptions:
+    bot_events:
+      - app_mention
+      - assistant_thread_started
+      - assistant_thread_context_changed
+      - message.im
+      - message.channels
+      - message.groups
+  # Quick-action buttons and menus arrive over Socket Mode; no Request URL needed.
+  interactivity:
+    is_enabled: true
+  org_deploy_enabled: false
+  socket_mode_enabled: true
+  token_rotation_enabled: false

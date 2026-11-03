@@ -1,0 +1,188 @@
+# Regenerates go.sum via go mod tidy after go.mod changes on a DependOnMe fix branch.
+# The Go toolchain version comes from the checked-out go.mod unless go_version is given.
+#
+# Security notes:
+# - The token that pushes to target repositories comes only from the repository secret
+#   DEPENDONME_TARGET_GITHUB_TOKEN. Workflow inputs are visible to anyone who can read this
+#   repository's runs, so a token is never passed as an input.
+# - Inputs reach the shell only through environment variables, and are validated first.
+# - Run this workflow from a private repository: run logs name the target repositories.
+name: Go lock file updater
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_repo:
+        description: "Target repository (owner/repo)"
+        required: true
+        type: string
+      branch:
+        description: "Branch to update (e.g. dependonme/fix-abc12345)"
+        required: true
+        type: string
+      default_branch:
+        description: "Branch to compare go.mod against. Leave empty to auto-detect from the target repo."
+        required: false
+        default: ""
+        type: string
+      go_mod_path:
+        description: "Path to go.mod relative to repo root (e.g. go.mod or services/api/go.mod)"
+        required: true
+        type: string
+      go_version:
+        description: "Optional override for setup-go (e.g. 1.24). Leave empty to use the `go` line in go.mod, so go mod tidy does not bump it."
+        required: false
+        default: ""
+        type: string
+      goprivate:
+        description: "GOPRIVATE comma-separated module prefixes fetched with git instead of the proxy (e.g. github.com/acme/*). Empty = public modules only."
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  update-go-lock:
+    runs-on: ubuntu-latest
+    env:
+      TARGET_REPO: ${{ inputs.target_repo }}
+      BRANCH: ${{ inputs.branch }}
+      INPUT_DEFAULT_BRANCH: ${{ inputs.default_branch }}
+      GO_MOD_PATH: ${{ inputs.go_mod_path }}
+      GO_VERSION_INPUT: ${{ inputs.go_version }}
+      GOPRIVATE_INPUT: ${{ inputs.goprivate }}
+
+    steps:
+      - name: Validate inputs
+        env:
+          HAS_TOKEN: ${{ secrets.DEPENDONME_TARGET_GITHUB_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          [ "$HAS_TOKEN" = "true" ] || fail "Set the repository secret DEPENDONME_TARGET_GITHUB_TOKEN."
+          [[ "$TARGET_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || fail "target_repo must be owner/repo."
+          [[ "$BRANCH" =~ ^[A-Za-z0-9/_.-]+$ ]] || fail "Invalid branch name."
+          [[ -z "$INPUT_DEFAULT_BRANCH" || "$INPUT_DEFAULT_BRANCH" =~ ^[A-Za-z0-9/_.-]+$ ]] || fail "Invalid default_branch."
+          [[ "$GO_MOD_PATH" =~ ^([A-Za-z0-9_.@-]+/)*go\.mod$ ]] || fail "go_mod_path must be a relative path ending in go.mod."
+          [[ "$GO_MOD_PATH" != *..* ]] || fail "go_mod_path must not contain '..'."
+          [[ -z "$GO_VERSION_INPUT" || "$GO_VERSION_INPUT" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] || fail "Invalid go_version."
+          [[ -z "$GOPRIVATE_INPUT" || "$GOPRIVATE_INPUT" =~ ^[A-Za-z0-9_.*/,-]+$ ]] || fail "Invalid goprivate."
+          echo "Inputs validated"
+
+      - name: Checkout target repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ inputs.target_repo }}
+          ref: ${{ inputs.branch }}
+          token: ${{ secrets.DEPENDONME_TARGET_GITHUB_TOKEN }}
+          # The token is configured again only for the steps that need it.
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Resolve and fetch default branch for comparison
+        id: resolve-default-branch
+        env:
+          TOKEN: ${{ secrets.DEPENDONME_TARGET_GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          auth=(-c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)")
+          if [ -n "$INPUT_DEFAULT_BRANCH" ]; then
+            DEFAULT_BRANCH="$INPUT_DEFAULT_BRANCH"
+            echo "Using workflow input default_branch: $DEFAULT_BRANCH"
+          else
+            DEFAULT_BRANCH=$(git "${auth[@]}" ls-remote --symref origin HEAD 2>/dev/null | awk '/^ref:/ { r=$2; sub("refs/heads/", "", r); print r; exit }' || true)
+            if [ -z "$DEFAULT_BRANCH" ]; then
+              for try in main master; do
+                if git "${auth[@]}" ls-remote --heads origin "$try" 2>/dev/null | grep -q .; then
+                  DEFAULT_BRANCH=$try
+                  break
+                fi
+              done
+            fi
+          fi
+          [[ "${DEFAULT_BRANCH:-}" =~ ^[A-Za-z0-9/_.-]+$ ]] || { echo "::error::Could not resolve the default branch."; exit 1; }
+          echo "Default branch: $DEFAULT_BRANCH"
+          echo "default_branch=$DEFAULT_BRANCH" >> "$GITHUB_OUTPUT"
+          git "${auth[@]}" fetch origin "$DEFAULT_BRANCH" --depth=1
+
+      - name: Check if go.mod changed vs default branch
+        id: check-go-mod
+        env:
+          DEFAULT_BRANCH: ${{ steps.resolve-default-branch.outputs.default_branch }}
+        run: |
+          set -euo pipefail
+          [ -f "$GO_MOD_PATH" ] || { echo "::error::go.mod not found at $GO_MOD_PATH"; exit 1; }
+          if git diff "origin/$DEFAULT_BRANCH" -- "$GO_MOD_PATH" | grep -q .; then
+            echo "go_mod_changed=true" >> "$GITHUB_OUTPUT"
+            echo "go.mod differs from $DEFAULT_BRANCH; running go mod tidy"
+          else
+            echo "go_mod_changed=false" >> "$GITHUB_OUTPUT"
+            echo "go.mod matches $DEFAULT_BRANCH; skipping"
+          fi
+
+      - name: Set up Go (from go.mod)
+        if: steps.check-go-mod.outputs.go_mod_changed == 'true' && inputs.go_version == ''
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: ${{ inputs.go_mod_path }}
+          cache: false
+
+      - name: Set up Go (override)
+        if: steps.check-go-mod.outputs.go_mod_changed == 'true' && inputs.go_version != ''
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: ${{ inputs.go_version }}
+          cache: false
+
+      # Do not set GOTOOLCHAIN=local: if a dependency needs a newer Go than the `go` line, local-only
+      # mode fails. With the default (auto) the toolchain can upgrade for tidy; stray `toolchain`
+      # lines are dropped below. The `go` directive may still bump when the module graph requires it.
+      - name: Run go mod tidy
+        if: steps.check-go-mod.outputs.go_mod_changed == 'true'
+        env:
+          TOKEN: ${{ secrets.DEPENDONME_TARGET_GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          go version
+          # Private modules are cloned with git; this git config exists only for this step.
+          export GIT_CONFIG_GLOBAL="$RUNNER_TEMP/go-tidy.gitconfig"
+          trap 'rm -f "$GIT_CONFIG_GLOBAL"' EXIT
+          if [ -n "$GOPRIVATE_INPUT" ]; then
+            export GOPRIVATE="$GOPRIVATE_INPUT"
+            git config --global url."https://x-access-token:${TOKEN}@github.com/".insteadOf "https://github.com/"
+          fi
+          tidy() {
+            go mod tidy
+            go get toolchain@none || true
+            sed -i '/^toolchain[[:space:]]/d' go.mod
+            go mod tidy
+          }
+          ( cd "$(dirname "$GO_MOD_PATH")" && tidy )
+
+      - name: Commit and push go.mod / go.sum
+        if: steps.check-go-mod.outputs.go_mod_changed == 'true'
+        env:
+          TOKEN: ${{ secrets.DEPENDONME_TARGET_GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if ! git diff --name-only -z | grep -qzE '(^|/)go\.(mod|sum)$'; then
+            echo "go mod tidy did not change go.mod or go.sum"
+            exit 0
+          fi
+          git config user.name "dependonme-bot[bot]"
+          git config user.email "dependonme-bot[bot]@users.noreply.github.com"
+          git diff --name-only -z | grep -zE '(^|/)go\.(mod|sum)$' | xargs -0 git add --
+          git commit -m "chore(deps): update go.sum after go.mod change" \
+            -m "Regenerated with go mod tidy by DependOnMe." \
+            -m "Branch: $BRANCH" -m "Module: $GO_MOD_PATH"
+          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" \
+            push origin "HEAD:refs/heads/$BRANCH"
+          echo "Pushed go.mod / go.sum to $BRANCH"
+          {
+            echo "### go.sum updated"
+            echo "- Repository: \`$TARGET_REPO\`"
+            echo "- Branch: \`$BRANCH\`"
+            echo "- Module: \`$GO_MOD_PATH\`"
+          } >> "$GITHUB_STEP_SUMMARY"

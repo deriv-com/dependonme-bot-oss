@@ -1,0 +1,130 @@
+
+# ===========================================
+# Dependencies
+# ===========================================
+node_modules/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+venv/
+env/
+.Python
+pip-log.txt
+pip-delete-this-directory.txt
+
+# ===========================================
+# Build Outputs
+# ===========================================
+dist/
+build/
+*.egg-info/
+*.egg
+.eggs/
+*.whl
+
+# Frontend build
+frontend/dist/
+frontend/build/
+
+# ===========================================
+# Environment Variables
+# ===========================================
+.env
+.env.*
+!.env.example
+!.env.sample
+*.local
+
+# ===========================================
+# IDE & Editor
+# ===========================================
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+*.sublime-project
+*.sublime-workspace
+
+# ===========================================
+# Logs & Debug
+# ===========================================
+*.log
+logs/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# ===========================================
+# Testing
+# ===========================================
+.coverage
+coverage/
+htmlcov/
+.pytest_cache/
+.tox/
+.nox/
+.hypothesis/
+*.cover
+*.py,cover
+nosetests.xml
+coverage.xml
+*.lcov
+
+# ===========================================
+# Database / Data Storage
+# ===========================================
+*.db
+*.sqlite
+*.sqlite3
+postgres_data/
+backend/data/
+
+# ===========================================
+# Docker
+# ===========================================
+docker-compose.override.yml
+.docker/
+
+# ===========================================
+# Misc
+# ===========================================
+*.bak
+*.tmp
+*.temp
+.cache/
+.parcel-cache/
+.turbo/
+
+# Lock files (optional - uncomment if you want to ignore)
+# package-lock.json
+# pnpm-lock.yaml
+# poetry.lock
+
+# ===========================================
+# Secrets & Certificates (extra safety)
+# ===========================================
+*.pem
+*.key
+*.crt
+*.p12
+secrets/
+
+# AI Tool Configuration Files
+.cursorrules
+.clinerules
+.roo-config.json
+.chatgpt-instructions.md
+.claude-instructions.md
+.ai-rules.md
+
+# Temp files
+temp/
+
+.claude/
