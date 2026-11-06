@@ -30,7 +30,9 @@ def get_llm_client(settings: Settings, *, timeout_sec: Optional[float] = None) -
     http_client = httpx.Client(
         timeout=httpx.Timeout(timeout=timeout, connect=5.0),
         limits=_HTTP_LIMITS,
-        follow_redirects=True,
+        # A redirect would carry LLM_EXTRA_HEADERS (often a gateway key) and the prompt body
+        # to another host; httpx only strips Authorization on cross-origin redirects.
+        follow_redirects=False,
     )
     kwargs = {"api_key": settings.llm_api_key, "http_client": http_client}
     if settings.llm_base_url:

@@ -551,3 +551,27 @@ def test_analytics_viewer_cannot_trigger_collection(monkeypatch):
     role["value"] = deps.ROLE_ADMIN
     assert client.post("/api/analytics/collect?force=true").status_code == 200
     assert started == [True]
+
+
+def test_fix_contents_need_repo_access_not_just_org_membership(monkeypatch):
+    """GET /fix returns the repository file; scanned-org membership alone must not read it."""
+    gh = FakeGitHub({USER_TOKEN: {"admin": False, "maintain": False, "push": False, "pull": False}})
+    client, _ = _issues_client(
+        monkeypatch, gh, fix={**FIX, "original_content": "PRIVATE"}, repo={**ORG_REPO, "maintainers": []}
+    )
+
+    async def member(*_a, **_k):
+        return True
+
+    monkeypatch.setattr(issues_router, "user_is_scanned_org_member", member)
+    resp = client.get("/api/issues/issue1/fix")
+    assert resp.status_code == 403 and "PRIVATE" not in resp.text
+
+
+def test_dismiss_needs_live_write_not_the_maintainer_snapshot(monkeypatch):
+    """A stale or security-only snapshot entry must not dismiss alerts with the App token."""
+    gh = FakeGitHub({USER_TOKEN: SECURITY_ONLY})
+    client, issues = _issues_client(monkeypatch, gh)
+    resp = client.post("/api/issues/issue1/dismiss", json={"reason": "tolerable_risk"})
+    assert resp.status_code == 403
+    assert issues.get_by_id("issue1")["status"] == "open"

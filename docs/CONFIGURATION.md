@@ -14,11 +14,11 @@ filled in, and the backend logs one line per integration at startup saying wheth
 
 | Variable | Purpose |
 | --- | --- |
-| `SECRET_KEY` | Signs session tokens (JWT). Generate with `python -c "import secrets; print(secrets.token_hex(32))"`. |
-| `ENCRYPTION_KEY` | Encrypts stored GitHub and Slack tokens. Generate the same way. Changing it makes stored tokens unreadable. |
+| `SECRET_KEY` | Signs session tokens (JWT). At least 32 characters. Generate with `python -c "import secrets; print(secrets.token_hex(32))"`. |
+| `ENCRYPTION_KEY` | Encrypts stored GitHub and Slack tokens. At least 32 characters; generate the same way. Changing it makes stored tokens unreadable. |
 | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | GitHub OAuth app used for sign-in (see below). |
 | `GCS_BUCKET_NAME` | Google Cloud Storage bucket that holds the data files. Credentials come from Application Default Credentials (`GOOGLE_APPLICATION_CREDENTIALS`, or the workload identity of the host). |
-| `ADMIN_GITHUB_LOGINS` | Comma-separated GitHub logins that get the admin role. Admins can grant roles to others from the web app. Each login is bound to the numeric ID of the first GitHub account that signs in with it (stored in `data/admin_identity_pins.json`), so if someone renames their account and another person registers the old login, the newcomer gets nothing. To move a login to another account, delete its entry from that file. The same applies to `SUPER_ADMIN_GITHUB_LOGINS`. |
+| `ADMIN_GITHUB_LOGINS` | Comma-separated GitHub logins that get the admin role. Admins can grant roles to others from the web app. Each login is bound to the numeric ID of the first GitHub account that signs in with it (stored in `data/admin_identity_pins.json`), so if someone renames their account and another person registers the old login, the newcomer gets nothing. To move a login to another account, delete its entry from that file. The same applies to `SUPER_ADMIN_GITHUB_LOGINS`. Removing a login from this list revokes the admin role it was given at startup on the next restart; a role an admin set in the web app stays until it is changed there. |
 
 ## URLs
 
@@ -145,7 +145,7 @@ and event the bot uses. The web app works without Slack.
 | --- | --- |
 | `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET`, `SLACK_SIGNING_SECRET` | App credentials, used when people link their Slack account. Redirect URL: `<BACKEND_URL>/api/auth/slack/callback`. |
 | `SLACK_BOT_TOKEN` | Bot User OAuth Token (`xoxb-…`): DMs, channel posts, the workspace roster and matching GitHub users to Slack users by email. |
-| `SLACK_APP_TOKEN` | App-level token (`xapp-…`) with `connections:write`. Turns on the Slack agent over Socket Mode; no public Request URL is needed. Without it, DMs are still sent but buttons and menus in them do nothing. |
+| `SLACK_APP_TOKEN` | App-level token (`xapp-…`) with `connections:write`. Turns on the Slack agent over Socket Mode; no public Request URL is needed. Without it, DMs are still sent but buttons and menus in them do nothing. The agent answers questions about security data only in DMs, the assistant pane and private channels, never in public channels or channels shared with another organization. Identity, maintainer, pull request closing and org-scan changes run only when the conversation contains nothing but the requester's own messages. |
 | `SLACK_ORG_SCAN_NOTIFY_CHANNEL` | Channel (name or ID) for org-scan digests and autofix notices. The bot must be a member. |
 | `SLACK_ORG_SCAN_NOTIFY_CHANNELS` | JSON object of per-org channel overrides: `{"acme":"#acme-security"}`. Admins can also set these in the web app. |
 | `SLACK_ACTIVITY_ALERTS_CHANNEL` | Channel that mirrors what maintainers do through the Slack agent (fix triggered, pull request opened, alerts muted), one thread per day. |
@@ -187,13 +187,18 @@ lock file on the fix branch. This is off until `LOCKFILE_WORKFLOW_REPO` is set.
 In that repository, add the Actions secret `DEPENDONME_TARGET_GITHUB_TOKEN`: a fine-grained token
 with Contents read and write on the repositories being fixed (and read access to any private Go
 modules). The workflows use only this secret; the backend never sends a token as a workflow input,
-because inputs are visible to anyone who can read the repository's runs. The workflows also
-install with lifecycle scripts turned off, so dependency code never runs next to the token.
+because inputs are visible to anyone who can read the repository's runs.
+
+Package managers can run code from the repository they install in (`.pnpmfile.cjs`, a
+`.yarnrc` `yarnPath` or plugins) even with lifecycle scripts off. The Node workflow therefore
+runs the package manager in a separate job that has no secrets and no `GITHUB_TOKEN`
+permissions, and a second job with a fresh checkout copies in only lock file paths and commits
+with git hooks disabled. The Go workflow runs no code from the repository.
 
 ## Troubleshooting
 
-- **The backend exits at startup:** `SECRET_KEY` and `ENCRYPTION_KEY` are required, and
-  `LLM_MODEL` is required when `LLM_API_KEY` is set.
+- **The backend exits at startup:** `SECRET_KEY` and `ENCRYPTION_KEY` are required (at least
+  32 characters each), and `LLM_MODEL` is required when `LLM_API_KEY` is set.
 - **GitHub sign-in fails with a redirect error:** the OAuth app's callback URL must be exactly
   `<FRONTEND_URL>/auth/callback`.
 - **Matching GitHub users to Slack users by email returns an error:** the bot needs

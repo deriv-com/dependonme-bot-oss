@@ -174,11 +174,13 @@ jobs:
           git config user.name "dependonme-bot[bot]"
           git config user.email "dependonme-bot[bot]@users.noreply.github.com"
           git diff --name-only -z | grep -zE '(^|/)go\.(mod|sum)$' | xargs -0 git add --
-          git commit -m "chore(deps): update go.sum after go.mod change" \
+          git -c core.hooksPath=/dev/null commit --no-verify \
+            -m "chore(deps): update go.sum after go.mod change" \
             -m "Regenerated with go mod tidy by DependOnMe." \
             -m "Branch: $BRANCH" -m "Module: $GO_MOD_PATH"
-          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" \
-            push origin "HEAD:refs/heads/$BRANCH"
+          git -c core.hooksPath=/dev/null \
+            -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" \
+            push --no-verify origin "HEAD:refs/heads/$BRANCH"
           echo "Pushed go.mod / go.sum to $BRANCH"
           {
             echo "### go.sum updated"

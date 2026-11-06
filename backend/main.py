@@ -21,6 +21,10 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# Marks role records created from ADMIN_GITHUB_LOGINS, so they can be revoked when the login is
+# removed from that setting. Roles set in the admin UI carry ROLE_SOURCE_ADMIN_UI instead.
+ROLE_SOURCE_ENV_SEED = "admin_github_logins"
+
 from models import HealthResponse
 from services import (
     AuthService,
@@ -98,7 +102,22 @@ async def lifespan(app: FastAPI):
         from models import users_store, roles_store
         from services.identity_pins import login_matches_pinned
         admin_usernames_lower = [u.lower() for u in settings.ADMIN_USERS]
-        for user in users_store.get_all():
+        users_by_id = {u.get("id"): u for u in users_store.get_all() if u.get("id")}
+        # Revoke seeded admin records whose login was removed from ADMIN_GITHUB_LOGINS (or whose
+        # account no longer matches the pinned GitHub id). Roles set in the admin UI are kept.
+        for rec in roles_store.get_all():
+            if rec.get("source") != ROLE_SOURCE_ENV_SEED:
+                continue
+            seeded_user = users_by_id.get(rec.get("user_id")) or {}
+            gh = (seeded_user.get("github_username") or "").strip().lower()
+            if gh in admin_usernames_lower and login_matches_pinned(seeded_user, settings.ADMIN_USERS):
+                continue
+            roles_store.delete(rec["id"])
+            logger.info(
+                "✅ [Startup] Revoked seeded admin role for %s (no longer in ADMIN_GITHUB_LOGINS)",
+                rec.get("github_username") or rec.get("user_id"),
+            )
+        for user in users_by_id.values():
             gh = (user.get("github_username") or "").strip().lower()
             if not gh or gh not in admin_usernames_lower:
                 continue
@@ -114,6 +133,7 @@ async def lifespan(app: FastAPI):
                 "user_id": user_id,
                 "github_username": gh,
                 "role": "admin",
+                "source": ROLE_SOURCE_ENV_SEED,
             })
             logger.info("✅ [Startup] Seeded admin role for user %s", gh)
     except Exception as e:
@@ -281,6 +301,10 @@ app = FastAPI(
     version=_BACKEND_VERSION,
     lifespan=lifespan,
     redirect_slashes=False,  # Prevent 307 redirects that lose Authorization header
+    # The interactive API docs and schema are only served in DEBUG.
+    docs_url="/docs" if get_settings().debug else None,
+    redoc_url=None,
+    openapi_url="/openapi.json" if get_settings().debug else None,
 )
 
 

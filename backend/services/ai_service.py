@@ -9,7 +9,10 @@ import re
 from config import Settings
 from services.llm_client import get_llm_client
 from models.schemas import FixCategory
-from services.dependency_name_guard import validate_single_package_json_fix
+from services.dependency_name_guard import (
+    unsafe_package_json_changes,
+    validate_single_package_json_fix,
+)
 
 # Maximum characters for file content to avoid token limits
 # Large-context models accept ~200k tokens;
@@ -476,6 +479,15 @@ This structure helps identify:
                             "error": f"AI response appears incomplete. Original file: {original_size:,} characters, AI returned: {fixed_size:,} characters. The AI may have only returned a snippet instead of the complete file. Please try regenerating the fix."
                         }
             
+            # Every fix (not only Dependabot ones) that rewrites a package.json gets the
+            # scripts / non-registry source check.
+            if (file_path or "").endswith("package.json") and not (
+                issue_type == "dependabot" and package_name
+            ):
+                unsafe = unsafe_package_json_changes(file_content, fixed_content)
+                if unsafe:
+                    return {"error": unsafe}
+
             # Generate diff
             diff = self._generate_diff(file_content, fixed_content, file_path)
             

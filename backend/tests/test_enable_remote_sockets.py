@@ -10,8 +10,8 @@ from config import Settings
 
 
 REQUIRED = {
-    "secret_key": "test-secret-key-for-unit-tests-only",
-    "encryption_key": "test-encryption-key-for-unit-tests",
+    "secret_key": "test-secret-key-for-unit-tests-only-0000",
+    "encryption_key": "test-encryption-key-for-unit-tests-0000",
 }
 
 

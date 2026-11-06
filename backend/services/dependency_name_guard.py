@@ -153,6 +153,77 @@ def format_npm_allowlist_for_prompt(
     )
 
 
+# Version values a fix may introduce: registry ranges/tags, workspace: and catalog: protocols.
+# Anything else (git+…, http(s)://, file:, link:, github:, user/repo, npm: aliases) points the
+# dependency at code outside the registry, so an AI fix may keep such a value but never add one.
+_SAFE_SPEC = re.compile(r"^[A-Za-z0-9.\-+*^~<>=|_ ]*$")
+_SAFE_PROTOCOL = ("workspace:", "catalog:")
+_SPEC_BLOCKS = _DEP_BLOCKS + ("overrides", "resolutions")
+
+
+def _is_safe_spec(value: str) -> bool:
+    v = value.strip()
+    return bool(_SAFE_SPEC.fullmatch(v)) or v.startswith(_SAFE_PROTOCOL)
+
+
+def _spec_leaves(node: Any, path: Tuple[str, ...], out: Dict[Tuple[str, ...], Any], depth: int) -> None:
+    if depth > 20:
+        return
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if isinstance(k, str):
+                _spec_leaves(v, path + (k,), out, depth + 1)
+    else:
+        out[path] = node
+
+
+def _spec_map(data: dict) -> Dict[Tuple[str, ...], Any]:
+    out: Dict[Tuple[str, ...], Any] = {}
+    for b in _SPEC_BLOCKS:
+        if b in data:
+            _spec_leaves(data[b], (b,), out, 0)
+    pnpm = data.get("pnpm")
+    if isinstance(pnpm, dict) and "overrides" in pnpm:
+        _spec_leaves(pnpm["overrides"], ("pnpm", "overrides"), out, 0)
+    return out
+
+
+def unsafe_package_json_changes(original_text: str, proposed_text: str) -> str:
+    """Why an AI-written package.json change is refused, or "" when it is acceptable.
+
+    Fixes only bump versions. They must not touch ``scripts`` (CI runs them on push, before any
+    review) or point a dependency at a non-registry source.
+    """
+    try:
+        proposed = json.loads(proposed_text or "{}")
+    except (TypeError, ValueError):
+        return "Refused: the proposed package.json is not valid JSON."
+    try:
+        original = json.loads(original_text or "{}")
+    except (TypeError, ValueError):
+        original = {}
+    if not isinstance(proposed, dict):
+        return "Refused: the proposed package.json is not a JSON object."
+    if not isinstance(original, dict):
+        original = {}
+    for field in ("scripts", "bin"):
+        if proposed.get(field) != original.get(field):
+            return f"Refused: the fix changes \"{field}\" in package.json; fixes may only change versions."
+    before = _spec_map(original)
+    bad: List[str] = []
+    for path, value in _spec_map(proposed).items():
+        if before.get(path) == value:
+            continue
+        if not isinstance(value, str) or not _is_safe_spec(value):
+            bad.append(f"{'.'.join(path)}={value!r}")
+    if bad:
+        return (
+            "Refused: the fix sets non-registry dependency versions in package.json: "
+            f"{sorted(bad)[:5]!r}. Use a version range from the npm registry."
+        )
+    return ""
+
+
 def new_dep_keys_in_file(original_text: str, proposed_text: str) -> Set[str]:
     a = collect_npm_names_from_json_text(original_text)
     b = collect_npm_names_from_json_text(proposed_text)
@@ -190,6 +261,9 @@ def validate_bulk_fix_against_dep_allowlist(
         otxt = (meta or {}).get("content") if isinstance(meta, dict) else None
         if not isinstance(otxt, str):
             otxt = ""
+        unsafe = unsafe_package_json_changes(otxt, proposed)
+        if unsafe:
+            return False, f"{unsafe} ({path})"
         not_allowed: Set[str] = set()
         for nk in new_dep_keys_in_file(otxt, proposed):
             if nk not in allow:
@@ -224,6 +298,9 @@ def validate_bulk_fix_against_dep_allowlist(
 def validate_single_package_json_fix(
     original_text: str, proposed_text: str, issue_package_name: str
 ) -> Tuple[bool, str]:
+    unsafe = unsafe_package_json_changes(original_text, proposed_text)
+    if unsafe:
+        return False, unsafe
     allow = collect_npm_names_from_json_text(original_text)
     pn = (issue_package_name or "").strip()
     if pn:

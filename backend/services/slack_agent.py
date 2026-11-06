@@ -28,6 +28,7 @@ import logging
 import re
 import secrets
 import threading
+import time
 from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -1179,6 +1180,37 @@ CLICK_BLOCKED_TOOLS = {
     "unmap_github_user_from_slack",
     "set_maintainer_inactive",
 }
+# Privileged writes the model could be talked into by text it did not get from the requester:
+# other people's (or other apps') thread messages, or repository-authored text (issue titles,
+# alert descriptions, AI fix summaries) returned by an earlier tool in the same turn. They run
+# only when everything in the model's context came from the requester or from this bot.
+UNTRUSTED_CONTEXT_BLOCKED_TOOLS = CLICK_BLOCKED_TOOLS | {
+    "update_repo_maintainers",
+    "close_fix_pr",
+    "start_org_scan",
+    "stop_org_scan",
+}
+# Tools whose results carry repository-authored free text.
+UNTRUSTED_TEXT_TOOLS = {
+    "get_repository_security_summary",
+    "list_security_issues",
+    "get_fix_prompt",
+    "get_fix_status",
+    "trigger_ai_fix",
+    "create_fix_pr",
+    "get_security_overview",
+    "list_repositories",
+    "get_top_stale_repos",
+}
+_UNTRUSTED_CONTEXT_ERROR = (
+    "For safety, I only change identities, maintainers, fix pull requests or org scans when the "
+    "conversation contains nothing but your own messages. Send the request on its own, in a new "
+    "message outside this thread or in a DM, and I will do it."
+)
+# Tools whose answers reveal repository security data. The answer is posted where the question
+# was asked, so these refuse in public channels and channels shared with other organisations.
+SECURITY_DATA_TOOLS = READ_REPO_TOOLS | READ_ORG_TOOLS | UNTRUSTED_TEXT_TOOLS
+_CHANNEL_EXPOSURE_TTL_SEC = 600
 _CLICK_BLOCKED_ERROR = (
     "For safety, identity and mapping changes are never run from a button. Type the request "
     "yourself (for example \"map octocat to @someone\") and I will do it."
@@ -2443,6 +2475,21 @@ def _md_inline_to_mrkdwn(text: str) -> str:
     return "\n".join(lines)
 
 
+_BROADCAST_RE = re.compile(r"<!(here|channel|everyone)(?:\|[^>]*)?>|<!subteam\^[^>]*>")
+
+
+def _neutralize_broadcasts(text: str) -> str:
+    """Turn <!here>/<!channel>/<!everyone>/<!subteam^…> in model output into inert text.
+
+    The model's answer can echo repository text or other people's messages, so it must never
+    be able to page a whole channel or user group.
+    """
+    def _sub(m: "re.Match[str]") -> str:
+        return f"@\u2060{m.group(1)}" if m.group(1) else "@\u2060group"
+
+    return _BROADCAST_RE.sub(_sub, text or "")
+
+
 def _strip_md_inline(text: str) -> str:
     """Remove inline markdown for plain_text contexts (header blocks)."""
     text = _re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r"\1", text)
@@ -2720,7 +2767,13 @@ def _reader_identity(slack_user_id: Optional[str]) -> Dict[str, Any]:
     if not login:
         return ctx
     ctx["is_admin"] = _require_admin(slack_user_id)[0] is None
-    ctx["is_super_admin"] = is_super_admin_user({"github_username": login})
+    # Org-wide visibility needs the dashboard account for this login to be linked to this very
+    # Slack user; a maintainer mapping alone (admin typo, spoofed handle) is not enough.
+    ctx["is_super_admin"] = (
+        bool(user)
+        and not _identity_conflict(slack_user_id, user)
+        and is_super_admin_user({"github_username": login})
+    )
     if user and user.get("id") and not _identity_conflict(slack_user_id, user):
         try:
             ctx["subscribed_repo_ids"] = {
@@ -3760,13 +3813,23 @@ class SlackAgentService:
         emitted = 0
         last_flush = loop.time()
 
-        async def _flush():
+        async def _flush(final: bool = False):
             nonlocal emitted
             if not buf:
                 return
             await _close_prep()
             text = "".join(buf)
             buf.clear()
+            if not final:
+                # Hold back a "<…" that may be the start of a broadcast mention split across
+                # deltas, so _neutralize_broadcasts sees it whole.
+                cut = text.rfind("<")
+                if cut != -1 and ">" not in text[cut:] and len(text) - cut < 64:
+                    buf.append(text[cut:])
+                    text = text[:cut]
+                    if not text:
+                        return
+            text = _neutralize_broadcasts(text)
             room = MAX_SLACK_TEXT - emitted
             if room <= 0:
                 return
@@ -3807,7 +3870,7 @@ class SlackAgentService:
 
         answer = await self._safe_answer(question, event, emit=emit, emit_task=emit_task)
         try:
-            await _flush()
+            await _flush(final=True)
             await _close_prep()
             if emitted == 0:
                 await client.chat_appendStream(
@@ -3885,7 +3948,7 @@ class SlackAgentService:
         )
         try:
             history = await self._fetch_thread_context(event.get("channel"), event)
-            return await self._answer(
+            answer = await self._answer(
                 question,
                 history,
                 requester_slack_id=event.get("user"),
@@ -3893,6 +3956,7 @@ class SlackAgentService:
                 emit_task=emit_task,
                 event=event,
             )
+            return _neutralize_broadcasts(answer) if isinstance(answer, str) else answer
         except Exception:
             logger.exception("❌ [Slack agent] failed to answer")
             msg = "Sorry, something went wrong while answering that. Please try again."
@@ -3920,13 +3984,18 @@ class SlackAgentService:
             return []
 
         history: List[Dict[str, str]] = []
-        for msg in resp.get("messages") or []:
-            if msg.get("ts") == event.get("ts"):
-                continue
+        requester = event.get("user")
+        kept = (resp.get("messages") or [])
+        kept = [m for m in kept if m.get("ts") != event.get("ts")][-MAX_THREAD_MESSAGES:]
+        for msg in kept:
             entry = self._history_entry(msg)
-            if entry:
-                history.append(entry)
-        return history[-MAX_THREAD_MESSAGES:]
+            if not entry:
+                continue
+            history.append(entry)
+            if entry["role"] != "assistant" and msg.get("user") != requester:
+                # Someone else (or another app) wrote part of the model's context.
+                event["_untrusted_context"] = True
+        return history
 
     # ------------------------------------------------------------------
     # LLM tool loop
@@ -4768,6 +4837,7 @@ class SlackAgentService:
             describe_slack_user,
             roster_user_by_id,
             roster_users,
+            is_username_match,
             search_roster_by_name,
         )
 
@@ -4822,6 +4892,14 @@ class SlackAgentService:
                 "error": f"'{handle}' matches {len(matches)} Slack members — ask which one, or "
                          f"have the admin @-mention them.",
                 "candidates": [describe_slack_user(u) for u in matches],
+            }, None
+        if not is_username_match(handle, matches[0]):
+            # Matched only on a display/real name, which any member can set to anything.
+            return {
+                "error": f"'{handle}' is not anyone's Slack username; it only matches a display "
+                         f"name, which members choose themselves. Have the admin @-mention the "
+                         f"person to confirm.",
+                "candidates": [describe_slack_user(matches[0])],
             }, None
         return None, matches[0]
 
@@ -4887,7 +4965,7 @@ class SlackAgentService:
                 login, user, repo,
             )
         if is_super_admin_user({"github_username": login}):
-            if conflict:
+            if conflict or not user:
                 # The shared live check would bypass for a super-admin login; that bypass needs
                 # a Slack identity confirmed by the dashboard account itself.
                 return (
@@ -6235,7 +6313,7 @@ class SlackAgentService:
     async def _post_thread(self, channel: str, thread_ts: Optional[str], markdown: str) -> None:
         try:
             await self._bolt_app.client.chat_postMessage(
-                channel=channel, thread_ts=thread_ts, markdown_text=markdown
+                channel=channel, thread_ts=thread_ts, markdown_text=_neutralize_broadcasts(markdown)
             )
         except Exception as e:
             logger.warning("⚠️ [Slack agent] progress post failed: %s", e)
@@ -6359,6 +6437,25 @@ class SlackAgentService:
             )
             return {"error": _CLICK_BLOCKED_ERROR}
 
+        if name in SECURITY_DATA_TOOLS:
+            exposure = await self._channel_exposure(str((event or {}).get("channel") or ""))
+            if exposure:
+                logger.info(
+                    "🚫 [Slack agent] %s refused for %s: %s", name, requester_slack_id, exposure
+                )
+                return {
+                    "error": f"I don't share security data in {exposure}, where people without "
+                             "access to these repositories can read it. Ask me in a DM (or in "
+                             "a private channel) and I will answer there."
+                }
+
+        if name in UNTRUSTED_CONTEXT_BLOCKED_TOOLS and (event or {}).get("_untrusted_context"):
+            logger.warning(
+                "🚫 [Slack agent] %s refused for %s: other people's or repository text is in "
+                "this turn's context", name, requester_slack_id,
+            )
+            return {"error": _UNTRUSTED_CONTEXT_ERROR}
+
         reader: Optional[Dict[str, Any]] = None
         if name in READ_REPO_TOOLS or name in READ_ORG_TOOLS:
             reader = await self._reader_context(requester_slack_id, event)
@@ -6418,7 +6515,41 @@ class SlackAgentService:
             )
             await self._mirror_tool_activity(name, kwargs, result, event)
 
+        if name in UNTRUSTED_TEXT_TOOLS and isinstance(event, dict):
+            event["_untrusted_context"] = True
         return result
+
+    async def _channel_exposure(self, channel: str) -> Optional[str]:
+        """Why ``channel`` is too open for security data (e.g. "a public channel"), else None.
+
+        DMs (and the assistant pane, which is a DM) are fine; so are private channels inside
+        the workspace. Fails closed when the channel cannot be looked up.
+        """
+        if not channel:
+            return None
+        if channel.startswith("D"):
+            return None
+        cache = self.__dict__.setdefault("_channel_exposure_cache", {})
+        hit = cache.get(channel)
+        now = time.monotonic()
+        if hit and now - hit[0] < _CHANNEL_EXPOSURE_TTL_SEC:
+            return hit[1]
+        try:
+            resp = await self._bolt_app.client.conversations_info(channel=channel)
+            info = resp.get("channel") or {}
+        except Exception as e:
+            logger.warning("⚠️ [Slack agent] conversations.info failed for %s: %s", channel, e)
+            return "a channel I could not check"
+        if info.get("is_im"):
+            reason = None
+        elif info.get("is_ext_shared") or info.get("is_pending_ext_shared"):
+            reason = "a channel shared with another organization"
+        elif not info.get("is_private"):
+            reason = "a public channel"
+        else:
+            reason = None
+        cache[channel] = (now, reason)
+        return reason
 
     async def _reader_context(
         self, slack_user_id: Optional[str], event: Optional[dict]

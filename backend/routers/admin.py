@@ -434,12 +434,14 @@ async def update_user_role(
     existing = roles_store.find_one(user_id=user_id)
     updated_at = now_iso()
     if existing:
-        roles_store.update(existing["id"], {"role": body.role})
+        # An explicit admin decision: no longer tied to ADMIN_GITHUB_LOGINS seeding.
+        roles_store.update(existing["id"], {"role": body.role, "source": "admin_ui"})
     else:
         roles_store.insert({
             "user_id": user_id,
             "github_username": github_username,
             "role": body.role,
+            "source": "admin_ui",
             "updated_at": updated_at,
         })
     admin_audit_store.insert({
