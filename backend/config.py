@@ -415,6 +415,11 @@ class Settings(BaseSettings):
         }
 
 
+# SECRET_KEY signs session tokens and ENCRYPTION_KEY derives the key that encrypts stored
+# GitHub/Slack tokens; short values are guessable offline.
+MIN_KEY_LENGTH = 32
+
+
 @lru_cache
 def get_settings() -> Settings:
     """Get the cached settings instance."""
@@ -430,6 +435,12 @@ def get_settings() -> Settings:
             "SECURITY ERROR: ENCRYPTION_KEY is required. "
             "Generate one with: python -c \"import secrets; print(secrets.token_hex(32))\""
         )
+    for name, value in (("SECRET_KEY", settings.secret_key), ("ENCRYPTION_KEY", settings.encryption_key)):
+        if len(value) < MIN_KEY_LENGTH:
+            raise ValueError(
+                f"SECURITY ERROR: {name} must be at least {MIN_KEY_LENGTH} characters. "
+                "Generate one with: python -c \"import secrets; print(secrets.token_hex(32))\""
+            )
     if settings.llm_api_key and not settings.llm_model:
         raise ValueError("LLM_MODEL is required when LLM_API_KEY is set.")
 

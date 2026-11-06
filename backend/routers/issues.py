@@ -870,7 +870,9 @@ async def get_fix(
         logger.error(f"❌ [Fix Generation] Issue {issue_id}: Issue not found")
         raise HTTPException(status_code=404, detail="Issue not found")
 
-    repo = await _get_repo_for_user_read(
+    # Returns the repository file's full contents, so scanned-org membership alone is not
+    # enough: the caller must be a maintainer of this repository (or have live push).
+    repo = await _get_repo_for_user(
         issue["repository_id"], current_user, github_service
     )
     if not repo:
@@ -1554,11 +1556,11 @@ async def dismiss_issue(
     if not issue:
         raise HTTPException(status_code=404, detail="Issue not found")
 
-    repo = await _get_repo_for_user(
+    # Dismissal writes to GitHub with the org App token, so the stored maintainer snapshot
+    # (possibly stale, includes roles without push) is not enough: require live write access.
+    repo = await _get_repo_for_user_write(
         issue["repository_id"], current_user, github_service
     )
-    if not repo:
-        raise HTTPException(status_code=403, detail="Access denied")
 
     settings = get_settings()
     github_token = await resolve_github_action_token(settings, repo, current_user, github_service)

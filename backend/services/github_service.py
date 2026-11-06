@@ -723,26 +723,15 @@ class GitHubService:
         """Get repository details."""
         import logging
         logger = logging.getLogger(__name__)
-        
-        # Log token info (first 10 chars only for security)
-        token_prefix = token[:10] + "..." if len(token) > 10 else token
-        logger.info(f"🔍 [GitHub] Fetching repository {owner}/{repo} with token: {token_prefix}")
-        
+
         async with httpx.AsyncClient(timeout=30.0) as client:
             url = f"{self.BASE_URL}/repos/{owner}/{repo}"
             headers = self._headers(token)
-            
-            logger.info(f"🔍 [GitHub] Request URL: {url}")
-            logger.info(f"🔍 [GitHub] Headers: Authorization=Bearer {token_prefix}, Accept={headers.get('Accept')}")
-            
             response = await client.get(url, headers=headers)
             
-            # Log full response details for debugging
-            logger.info(f"📡 [GitHub] Response status: {response.status_code}")
-            logger.info(f"📡 [GitHub] Response headers: {dict(response.headers)}")
+            logger.debug(f"[GitHub] get_repository {owner}/{repo}: {response.status_code}")
             
             response_text = response.text
-            logger.info(f"📡 [GitHub] Response body (first 500 chars): {response_text[:500]}")
             
             if response.status_code == 404:
                 raise HTTPException(
@@ -759,7 +748,6 @@ class GitHubService:
                     
                     logger.error(f"❌ [GitHub] 403 Forbidden - Message: {error_message}")
                     logger.error(f"❌ [GitHub] Documentation URL: {documentation_url}")
-                    logger.error(f"❌ [GitHub] Full error data: {error_data}")
                     
                     # Check for specific error types
                     if "SAML" in error_message or "organization" in error_message.lower() or "SAML enforcement" in error_message:
@@ -818,8 +806,7 @@ class GitHubService:
                 )
             
             repo_data = response.json()
-            logger.info(f"✅ [GitHub] Successfully fetched repository {owner}/{repo}")
-            logger.info(f"✅ [GitHub] Repository permissions: {repo_data.get('permissions', {})}")
+            logger.debug(f"[GitHub] Fetched repository {owner}/{repo}")
             
             return repo_data
     
@@ -1671,7 +1658,7 @@ class GitHubService:
         package_json_path: str,
         package_manager: str,
         dispatch_token: str,
-        node_version: str = "20",
+        node_version: str = "24",
         default_branch: Optional[str] = None,
         pnpm_version: Optional[str] = None,
     ) -> Optional[str]:
@@ -1753,7 +1740,7 @@ class GitHubService:
         package_json_path: str,
         package_manager: str,
         dispatch_token: str,
-        node_version: str = "20",
+        node_version: str = "24",
         default_branch: Optional[str] = None,
         pnpm_version: Optional[str] = None,
         poll_interval: int = 10,
@@ -2270,7 +2257,8 @@ class GitHubService:
                 response = await client.get(
                     f"{self.BASE_URL}/repos/{owner}/{repo}/secret-scanning/alerts",
                     headers=self._headers(token),
-                    params={"state": state, "per_page": per_page, "page": page},
+                    # Never fetch the secret values themselves.
+                    params={"state": state, "per_page": per_page, "page": page, "hide_secret": "true"},
                     timeout=30.0,
                 )
                 if response.status_code == 403:
@@ -2383,7 +2371,7 @@ class GitHubService:
             response = await client.get(
                 f"{self.BASE_URL}/repos/{owner}/{repo}/secret-scanning/alerts",
                 headers=self._headers(token),
-                params={"state": state, "per_page": 100},
+                params={"state": state, "per_page": 100, "hide_secret": "true"},
             )
 
             if response.status_code == 403:

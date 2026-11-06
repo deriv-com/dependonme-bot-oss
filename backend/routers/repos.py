@@ -417,6 +417,7 @@ async def subscribe_by_url(
     schedule_day_of_week: Optional[int] = Query(None),
     schedule_day_of_month: Optional[int] = Query(None),
     current_user: dict = Depends(get_current_user),
+    _rate_limit: None = Depends(rate_limited("scan")),
     github_service: GitHubService = Depends(get_github_service),
     scanner_service: ScannerService = Depends(get_scanner_service),
 ):
@@ -787,10 +788,13 @@ async def subscribe_repo(
     schedule_day_of_week: Optional[int] = None,
     schedule_day_of_month: Optional[int] = None,
     current_user: dict = Depends(get_current_user),
+    _rate_limit: None = Depends(rate_limited("scan")),
     github_service: GitHubService = Depends(get_github_service),
     scanner_service: ScannerService = Depends(get_scanner_service),
 ):
     """Subscribe to monitor a repository."""
+    if not _GITHUB_NAME_RE.fullmatch(owner) or not _GITHUB_NAME_RE.fullmatch(repo):
+        raise HTTPException(status_code=400, detail="Invalid repository name")
     github_token = current_user.get("_github_token")
     if not github_token:
         raise HTTPException(status_code=401, detail="GitHub token not available")

@@ -253,17 +253,12 @@ export async function disconnectSlack(): Promise<void> {
   }
 }
 
-export async function exchangeSlackCode(
-  code: string,
-  state: string,
-): Promise<{ success: boolean; message: string }> {
-  const response = await fetch(
-    `${API_BASE}/auth/slack/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
-    {
-      method: "POST",
-      headers: getHeaders(),
-    },
-  );
+export async function completeSlackLink(link: string): Promise<{ success: boolean }> {
+  const response = await fetch(`${API_BASE}/auth/slack/complete`, {
+    method: "POST",
+    headers: getHeaders(),
+    body: JSON.stringify({ link }),
+  });
   return handleResponse(response);
 }
 
@@ -1489,7 +1484,7 @@ export async function sendFollowUpSlack(params: {
 }): Promise<{ success: boolean; sent_to: string; message_preview?: string }> {
   const response = await fetch(`${API_BASE}/admin/outstanding-fixes/send-follow-up`, {
     method: "POST",
-    headers: { ...getHeaders(), "Content-Type": "application/json" },
+    headers: getHeaders(),
     body: JSON.stringify({
       repository_ids: params.repository_ids,
       send_to_test_dm: params.send_to_test_dm,
@@ -1594,7 +1589,7 @@ export async function putMaintainerSlackMapping(
   const enc = encodeURIComponent(githubLogin);
   const response = await fetch(`${API_BASE}/admin/maintainer-slack-mappings/${enc}`, {
     method: "PUT",
-    headers: { ...getHeaders(), "Content-Type": "application/json" },
+    headers: getHeaders(),
     body: JSON.stringify({ ...mapping, slack_image: mapping.slack_image ?? "" }),
   });
   return handleResponse<void>(response);
@@ -1616,7 +1611,7 @@ export async function patchMaintainerSlackMappingInactive(
   const enc = encodeURIComponent(githubLogin);
   const response = await fetch(`${API_BASE}/admin/maintainer-slack-mappings/${enc}`, {
     method: "PATCH",
-    headers: { ...getHeaders(), "Content-Type": "application/json" },
+    headers: getHeaders(),
     body: JSON.stringify({ inactive }),
   });
   return handleResponse<void>(response);

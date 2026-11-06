@@ -540,9 +540,11 @@ class AnalyticsService:
         """
         from models.json_store import analytics_doc_store, monthly_analytics_store
 
-        f = _parse_date(from_date) or ANALYTICS_START_DATE
-        t = _parse_date(to_date) or date.today()
         today = date.today()
+        # Clamp to the range data can exist in: each month in the range is a separate storage
+        # read, so an unbounded from_date (e.g. 0001-01-01) would mean ~24k reads per request.
+        f = max(_parse_date(from_date) or ANALYTICS_START_DATE, ANALYTICS_START_DATE)
+        t = min(_parse_date(to_date) or today, today)
 
         raw_days = monthly_analytics_store.get_days_range(f, t)
         snapshots = []

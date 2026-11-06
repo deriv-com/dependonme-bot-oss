@@ -3,6 +3,8 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from typing import Optional
 
+from pydantic import BaseModel
+
 from models import (
     OAuthLoginResponse,
     OAuthCallbackRequest,
@@ -237,38 +239,77 @@ async def slack_connect(
     return SlackConnectResponse(auth_url=auth_url, state=state)
 
 
+_SLACK_LINK_TTL_SEC = 600
+
+
+def _slack_settings_redirect(query: str):
+    from fastapi.responses import RedirectResponse
+
+    return RedirectResponse(url=f"{get_settings().frontend_url}/app/settings?{query}")
+
+
+async def _slack_bot_team_id() -> Optional[str]:
+    """Workspace ID of the configured bot token, or None when no bot token is set."""
+    import httpx
+
+    token = (get_settings().slack_bot_token or "").strip()
+    if not token:
+        return None
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.post(
+            "https://slack.com/api/auth.test", headers={"Authorization": f"Bearer {token}"}
+        )
+    data = resp.json() if resp.status_code == 200 else {}
+    if not data.get("ok") or not data.get("team_id"):
+        raise HTTPException(status_code=502, detail="Could not verify the Slack workspace")
+    return str(data["team_id"])
+
+
 @router.get("/slack/callback")
 async def slack_callback(
     code: str = Query(...),
     state: str = Query(...),
     auth_service: AuthService = Depends(get_auth_service),
 ):
-    """Handle Slack OAuth callback. Redirects to frontend after processing."""
+    """Slack OAuth callback (unauthenticated: Slack redirects the browser here).
+
+    The link is not applied here. The ``state`` only says which account *started* the flow, not
+    which browser finished it, so applying it directly would let someone send their connect
+    link to a victim and have the victim's Slack identity attached to their own account. The
+    result is parked on the starting account behind a one-time nonce, and the signed-in web
+    app completes it with ``POST /slack/complete`` (which must be the same account).
+    """
+    import hashlib
+    import secrets
+    import time
+
     github_user_id = auth_service.get_slack_state_user_id(state)
     if not github_user_id:
         raise HTTPException(status_code=400, detail="Invalid state parameter")
-    
+
     if not auth_service.verify_state(state, f"slack:{github_user_id}"):
         raise HTTPException(status_code=400, detail="Invalid state parameter")
-    
+
     slack_data = await auth_service.exchange_slack_code(code)
-    
+
     bot_token = slack_data.get("access_token")
     authed_user = slack_data.get("authed_user", {})
     slack_user_id = authed_user.get("id")
-    
-    # Get team info
-    team_info = slack_data.get("team", {})
+    team_info = slack_data.get("team", {}) or {}
     team_name = team_info.get("name", "")
-    
-    if not bot_token:
+
+    if not bot_token or not slack_user_id:
         raise HTTPException(status_code=400, detail="Failed to get Slack token")
-    
-    # Fetch Slack user profile info
+
+    # Only identities from the bot's own workspace may be linked.
+    expected_team = await _slack_bot_team_id()
+    if expected_team and str(team_info.get("id") or "") != expected_team:
+        return _slack_settings_redirect("slack_callback=true&error=wrong_workspace")
+
     slack_username = ""
     slack_avatar = ""
     slack_display_name = ""
-    
+
     import httpx
     try:
         async with httpx.AsyncClient() as client:
@@ -277,46 +318,81 @@ async def slack_callback(
                 headers={"Authorization": f"Bearer {bot_token}"},
                 params={"user": slack_user_id},
             )
-            print(f"[Slack Profile] Response status: {response.status_code}")
             if response.status_code == 200:
                 user_info = response.json()
-                print(f"[Slack Profile] API response ok: {user_info.get('ok')}")
                 if user_info.get("ok"):
                     profile = user_info.get("user", {}).get("profile", {})
                     slack_username = user_info.get("user", {}).get("name", "")
                     slack_display_name = profile.get("display_name") or profile.get("real_name", "")
                     slack_avatar = profile.get("image_192", "") or profile.get("image_72", "")
-                    print(f"[Slack Profile] Found: {slack_display_name} (@{slack_username})")
-                else:
-                    print(f"[Slack Profile] Error: {user_info.get('error')}")
-    except Exception as e:
-        print(f"[Slack Profile] Exception: {e}")
-    
-    # Look up user by GitHub ID (which is what's stored in state)
+    except Exception:
+        pass
+
     user_data = users_store.find_one(github_id=int(github_user_id))
     if not user_data:
         raise HTTPException(status_code=404, detail="User not found")
-    
-    # Store bot token - bot tokens (xoxb-*) are long-lived and don't expire
-    # They only become invalid if:
-    # 1. The Slack app is uninstalled from the workspace
-    # 2. The token is manually revoked
-    # 3. The workspace removes the app
-    # This means users only need to authenticate once, and the token persists indefinitely
+
+    nonce = secrets.token_urlsafe(32)
     users_store.update(user_data["id"], {
-        "slack_user_id": slack_user_id,
-        "slack_access_token": auth_service.encrypt_token(bot_token),  # Bot token - doesn't expire
-        "slack_team_name": team_name,
-        "slack_username": slack_username,
-        "slack_display_name": slack_display_name,
-        "slack_avatar": slack_avatar,
+        "slack_pending_link": {
+            "nonce_sha256": hashlib.sha256(nonce.encode()).hexdigest(),
+            "expires_at": int(time.time()) + _SLACK_LINK_TTL_SEC,
+            "slack_user_id": slack_user_id,
+            # Bot tokens (xoxb-*) do not expire; stored encrypted.
+            "slack_access_token": auth_service.encrypt_token(bot_token),
+            "slack_team_name": team_name,
+            "slack_username": slack_username,
+            "slack_display_name": slack_display_name,
+            "slack_avatar": slack_avatar,
+        },
     })
-    
-    # Redirect to frontend settings page after successful connection
-    from fastapi.responses import RedirectResponse
-    from config import get_settings
-    settings = get_settings()
-    return RedirectResponse(url=f"{settings.frontend_url}/app/settings?slack_callback=true&success=true")
+    return _slack_settings_redirect(f"slack_callback=true&slack_link={nonce}")
+
+
+class SlackCompleteRequest(BaseModel):
+    link: str
+
+
+@router.post("/slack/complete")
+async def slack_complete(
+    body: SlackCompleteRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    """Apply a pending Slack link, only for the signed-in account that started the flow."""
+    import hashlib
+    import hmac
+    import time
+
+    user = users_store.get_by_id(current_user["id"]) or {}
+    pending = user.get("slack_pending_link") or {}
+    given = hashlib.sha256((body.link or "").encode()).hexdigest()
+    if (
+        not pending
+        or not hmac.compare_digest(str(pending.get("nonce_sha256") or ""), given)
+        or int(pending.get("expires_at") or 0) < int(time.time())
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="This Slack connection link is invalid or has expired. Connect Slack again.",
+        )
+    slack_user_id = pending.get("slack_user_id")
+    other = users_store.find_one(slack_user_id=slack_user_id)
+    if other and other.get("id") != user.get("id"):
+        users_store.update(user["id"], {"slack_pending_link": None})
+        raise HTTPException(
+            status_code=409,
+            detail="That Slack account is already linked to another Dependonme user.",
+        )
+    users_store.update(user["id"], {
+        "slack_user_id": slack_user_id,
+        "slack_access_token": pending.get("slack_access_token"),
+        "slack_team_name": pending.get("slack_team_name", ""),
+        "slack_username": pending.get("slack_username", ""),
+        "slack_display_name": pending.get("slack_display_name", ""),
+        "slack_avatar": pending.get("slack_avatar", ""),
+        "slack_pending_link": None,
+    })
+    return {"success": True}
 
 
 @router.post("/slack/test-message")

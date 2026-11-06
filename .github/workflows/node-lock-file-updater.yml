@@ -6,7 +6,12 @@
 #   DEPENDONME_TARGET_GITHUB_TOKEN. Workflow inputs are visible to anyone who can read this
 #   repository's runs, so a token is never passed as an input.
 # - Inputs reach the shell only through environment variables, and are validated first.
-# - Installs run without lifecycle scripts, so dependency code never runs next to the token.
+# - The package manager runs in its own job ("generate") that has no secrets and no
+#   GITHUB_TOKEN permissions. Package managers execute code from the target repository
+#   (.pnpmfile.cjs, .yarnrc yarnPath and plugins) even with lifecycle scripts off, and a job's
+#   secrets sit in the runner's memory for the whole job, so that code must never share a job
+#   with the push token. "prepare" (token, no repository code) exports the tree; "push" (token,
+#   fresh checkout) copies in only validated lock file paths and commits with git hooks off.
 # - Run this workflow from a private repository: run logs name the target repositories.
 name: Node lock file updater
 
@@ -39,9 +44,9 @@ on:
           - yarn
           - pnpm
       node_version:
-        description: "Node.js version to use (default: 20)"
+        description: "Node.js version to use (default: 24)"
         required: false
-        default: "20"
+        default: "24"
         type: string
       pnpm_version:
         description: "pnpm version for pnpm only (e.g. 9 or 9.15.4). If empty, reads \"packageManager\" (pnpm@x.y.z) next to package_json_path; if missing, defaults to 9. Ignored when the root package.json declares pnpm in \"packageManager\"."
@@ -52,18 +57,22 @@ on:
 permissions:
   contents: read
 
-jobs:
-  update-lock-file:
-    runs-on: ubuntu-latest
-    env:
-      TARGET_REPO: ${{ inputs.target_repo }}
-      BRANCH: ${{ inputs.branch }}
-      INPUT_DEFAULT_BRANCH: ${{ inputs.default_branch }}
-      PACKAGE_JSON_PATH: ${{ inputs.package_json_path }}
-      PACKAGE_MANAGER: ${{ inputs.package_manager }}
-      NODE_VERSION_INPUT: ${{ inputs.node_version }}
-      PNPM_VERSION_INPUT: ${{ inputs.pnpm_version }}
+env:
+  TARGET_REPO: ${{ inputs.target_repo }}
+  BRANCH: ${{ inputs.branch }}
+  INPUT_DEFAULT_BRANCH: ${{ inputs.default_branch }}
+  PACKAGE_JSON_PATH: ${{ inputs.package_json_path }}
+  PACKAGE_MANAGER: ${{ inputs.package_manager }}
+  NODE_VERSION_INPUT: ${{ inputs.node_version }}
+  PNPM_VERSION_INPUT: ${{ inputs.pnpm_version }}
 
+jobs:
+  # Holds the token. Runs no code from the target repository.
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      package_json_changed: ${{ steps.check-package-json.outputs.package_json_changed }}
+      default_branch: ${{ steps.resolve-default-branch.outputs.default_branch }}
     steps:
       - name: Validate inputs
         env:
@@ -88,7 +97,6 @@ jobs:
           repository: ${{ inputs.target_repo }}
           ref: ${{ inputs.branch }}
           token: ${{ secrets.DEPENDONME_TARGET_GITHUB_TOKEN }}
-          # The token is configured again only for the push step.
           persist-credentials: false
           fetch-depth: 0
 
@@ -123,6 +131,7 @@ jobs:
         env:
           DEFAULT_BRANCH: ${{ steps.resolve-default-branch.outputs.default_branch }}
         run: |
+          set -euo pipefail
           if git diff "origin/$DEFAULT_BRANCH" -- "$PACKAGE_JSON_PATH" | grep -q .; then
             echo "package_json_changed=true" >> "$GITHUB_OUTPUT"
             echo "package.json differs from $DEFAULT_BRANCH; updating the lock file"
@@ -130,6 +139,46 @@ jobs:
             echo "package_json_changed=false" >> "$GITHUB_OUTPUT"
             echo "package.json matches $DEFAULT_BRANCH; skipping"
           fi
+
+      - name: Export tracked files
+        if: steps.check-package-json.outputs.package_json_changed == 'true'
+        run: git archive --format=tar -o "$RUNNER_TEMP/source.tar" HEAD
+
+      - name: Upload source
+        if: steps.check-package-json.outputs.package_json_changed == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: source
+          path: ${{ runner.temp }}/source.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  # No secrets and no GITHUB_TOKEN permissions: this job runs the package manager, which can
+  # execute code from the target repository.
+  generate:
+    needs: prepare
+    if: needs.prepare.outputs.package_json_changed == 'true'
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      changed: ${{ steps.collect.outputs.changed }}
+    steps:
+      - name: Download source
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: source
+          path: ${{ runner.temp }}/source
+
+      - name: Extract source
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/src"
+          tar -xf "$RUNNER_TEMP/source/source.tar" -C "$GITHUB_WORKSPACE/src"
+          cd "$GITHUB_WORKSPACE/src"
+          # A throwaway repository, only to see which lock files the install changed.
+          git init -q
+          git -c user.name=x -c user.email=x@invalid -c core.hooksPath=/dev/null add -A
+          git -c user.name=x -c user.email=x@invalid -c core.hooksPath=/dev/null commit -qm base
 
       - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -141,6 +190,7 @@ jobs:
       - name: Resolve pnpm version
         id: pnpm-version
         if: inputs.package_manager == 'pnpm'
+        working-directory: src
         run: |
           set -euo pipefail
           echo "pnpm_from_root=false" >> "$GITHUB_OUTPUT"
@@ -168,6 +218,7 @@ jobs:
         if: inputs.package_manager == 'pnpm' && steps.pnpm-version.outputs.pnpm_from_root == 'true'
         uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
         with:
+          package_json_file: src/package.json
           run_install: false
 
       - name: Set up pnpm (explicit version)
@@ -180,18 +231,17 @@ jobs:
       - name: Detect working directory
         id: workdir
         run: |
-          WORKDIR=$(dirname "$PACKAGE_JSON_PATH")
+          WORKDIR="src/$(dirname "$PACKAGE_JSON_PATH")"
           echo "workdir=$WORKDIR" >> "$GITHUB_OUTPUT"
           echo "Working directory: $WORKDIR"
 
-      # No lifecycle scripts: dependency code must not run in this job.
       - name: Update lock file (npm)
-        if: steps.check-package-json.outputs.package_json_changed == 'true' && inputs.package_manager == 'npm'
+        if: inputs.package_manager == 'npm'
         working-directory: ${{ steps.workdir.outputs.workdir }}
         run: npm install --package-lock-only --ignore-scripts --legacy-peer-deps
 
       - name: Update lock file (yarn)
-        if: steps.check-package-json.outputs.package_json_changed == 'true' && inputs.package_manager == 'yarn'
+        if: inputs.package_manager == 'yarn'
         working-directory: ${{ steps.workdir.outputs.workdir }}
         env:
           # Yarn 2+ reads this; Yarn 1 uses --ignore-scripts.
@@ -205,16 +255,87 @@ jobs:
           fi
 
       - name: Update lock file (pnpm)
-        if: steps.check-package-json.outputs.package_json_changed == 'true' && inputs.package_manager == 'pnpm'
+        if: inputs.package_manager == 'pnpm'
         working-directory: ${{ steps.workdir.outputs.workdir }}
         run: pnpm install --lockfile-only --no-frozen-lockfile --ignore-scripts
 
-      - name: Discard metadata-only lock file changes
-        id: lock-changes
-        if: steps.check-package-json.outputs.package_json_changed == 'true'
-        working-directory: ${{ steps.workdir.outputs.workdir }}
+      - name: Collect changed lock files
+        id: collect
+        working-directory: src
         run: |
           set -euo pipefail
+          OUT="$RUNNER_TEMP/lockfiles"
+          mkdir -p "$OUT"
+          git -c core.hooksPath=/dev/null diff --name-only -z \
+            | { grep -zE '(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml)$' || true; } \
+            | while IFS= read -r -d '' F; do
+                [ -f "$F" ] && [ ! -L "$F" ] || continue
+                mkdir -p "$OUT/$(dirname "$F")"
+                cp -- "$F" "$OUT/$F"
+                echo "Changed: $F"
+              done
+          if [ -n "$(find "$OUT" -type f -print -quit)" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "No lock file changes"
+          fi
+
+      - name: Upload lock files
+        if: steps.collect.outputs.changed == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: lockfiles
+          path: ${{ runner.temp }}/lockfiles/
+          retention-days: 1
+          if-no-files-found: error
+
+  # Holds the token. Treats the lock files from "generate" as untrusted data.
+  push:
+    needs: [prepare, generate]
+    if: needs.generate.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout target repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ inputs.target_repo }}
+          ref: ${{ inputs.branch }}
+          token: ${{ secrets.DEPENDONME_TARGET_GITHUB_TOKEN }}
+          persist-credentials: false
+
+      - name: Download lock files
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: lockfiles
+          path: ${{ runner.temp }}/lockfiles
+
+      - name: Apply lock files
+        run: |
+          set -euo pipefail
+          SRC="$RUNNER_TEMP/lockfiles"
+          ROOT="$(pwd -P)"
+          fail() { echo "::error::$1"; exit 1; }
+          # Only regular files at plain lock file paths; never through a symlink, never into .git.
+          [ -z "$(find "$SRC" ! -type f ! -type d -print -quit)" ] || fail "Artifact contains non-regular files."
+          while IFS= read -r -d '' F; do
+            REL="${F#"$SRC"/}"
+            [[ "$REL" =~ ^([A-Za-z0-9_.@-]+/)*(package-lock\.json|yarn\.lock|pnpm-lock\.yaml)$ ]] || fail "Unexpected path: $REL"
+            [[ "$REL" != *..* && "$REL" != .git/* && "$REL" != */.git/* ]] || fail "Unexpected path: $REL"
+            DEST="$ROOT/$REL"
+            DIR="$(dirname "$DEST")"
+            [ -d "$DIR" ] || fail "Directory missing for $REL"
+            [ "$(cd "$DIR" && pwd -P)" = "$DIR" ] || fail "Symlinked directory in $REL"
+            [ ! -L "$DEST" ] || fail "Refusing to write through symlink $REL"
+            cp -- "$F" "$DEST"
+            echo "Applied: $REL"
+          done < <(find "$SRC" -type f -print0)
+
+      - name: Discard metadata-only lock file changes
+        id: lock-changes
+        run: |
+          set -euo pipefail
+          cd "$(dirname "$PACKAGE_JSON_PATH")"
           # Revert a lock file whose diff only touches the root name/version (first 25 lines).
           for LOCK in package-lock.json yarn.lock pnpm-lock.yaml; do
             [ -f "$LOCK" ] || continue
@@ -245,11 +366,13 @@ jobs:
           git config user.email "dependonme-bot[bot]@users.noreply.github.com"
           # Stage only lock files.
           git diff --name-only -z | grep -zE '(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml)$' | xargs -0 git add --
-          git commit -m "chore(deps): update lock file after dependency fix" \
+          git -c core.hooksPath=/dev/null commit --no-verify \
+            -m "chore(deps): update lock file after dependency fix" \
             -m "Regenerated by DependOnMe after a package.json update." \
             -m "Branch: $BRANCH" -m "Package manager: $PACKAGE_MANAGER"
-          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" \
-            push origin "HEAD:refs/heads/$BRANCH"
+          git -c core.hooksPath=/dev/null \
+            -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" \
+            push --no-verify origin "HEAD:refs/heads/$BRANCH"
           echo "Lock file pushed to $BRANCH"
           {
             echo "### Lock file updated"

@@ -264,20 +264,29 @@ def search_roster_by_name(text: str, limit: int = 8) -> List[Dict[str, Any]]:
     needle = str(text or "").strip().lstrip("@").lower()
     if not needle:
         return []
-    exact: List[Dict[str, Any]] = []
-    partial: List[Dict[str, Any]] = []
+    by_username: List[Dict[str, Any]] = []
+    others: List[Dict[str, Any]] = []
     for u in roster_users():
+        username = str(u.get("name") or "").strip().lower()
         fields = [
-            str(u.get("name") or "").strip().lower(),
+            username,
             str(u.get("display_name") or "").strip().lower(),
             str(u.get("real_name") or "").strip().lower(),
         ]
-        if needle in [f for f in fields if f]:
-            exact.append(u)
+        if username and needle == username:
+            by_username.append(u)
         elif any(needle in f for f in fields if f):
-            partial.append(u)
-    # An exact handle/name hit always beats substring noise; only equals compete for ambiguity.
-    return (exact or partial)[: max(1, int(limit or 8))]
+            others.append(u)
+    # Only the Slack username is unique and admin-controlled. Display and real names are
+    # chosen by each member, so an exact display-name hit must not outrank the real person:
+    # those all compete as candidates.
+    return (by_username or others)[: max(1, int(limit or 8))]
+
+
+def is_username_match(text: str, user: Dict[str, Any]) -> bool:
+    """True when ``text`` is exactly ``user``'s Slack username (unique, unlike display names)."""
+    needle = str(text or "").strip().lstrip("@").lower()
+    return bool(needle) and needle == str(user.get("name") or "").strip().lower()
 
 
 def describe_slack_user(user: Dict[str, Any]) -> Dict[str, Any]:

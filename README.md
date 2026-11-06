@@ -65,7 +65,7 @@ npm run dev
 ```
 
 - Web app: http://localhost:4321
-- API: http://localhost:8000 (interactive docs at `/docs`)
+- API: http://localhost:8000 (interactive docs at `/docs` when `DEBUG=true`)
 
 ## Documentation
 

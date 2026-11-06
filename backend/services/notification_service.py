@@ -18,6 +18,11 @@ from services.maintainer_slack_mentions import slack_maintainer_mentions_for_rep
 logger = logging.getLogger(__name__)
 
 # Slack Web API: bound connect/read; transient failures retried in _chat_post_message.
+def _slack_escape(text: Any) -> str:
+    """Escape &, <, > so repository-authored text cannot form Slack links or @-mentions."""
+    return str(text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 _SLACK_HTTP_TIMEOUT = httpx.Timeout(25.0, connect=10.0)
 _SLACK_POST_MAX_ATTEMPTS = 3
 
@@ -207,6 +212,7 @@ class NotificationService:
         fix_details: Optional[Dict[str, Any]] = None,
     ) -> bool:
         """Send a Slack notification about an AI-generated fix."""
+        issue_title = _slack_escape(issue_title)
         user = users_store.get_by_id(user_id)
         
         if not user or not user.get("slack_user_id") or not user.get("slack_access_token"):
@@ -247,7 +253,7 @@ class NotificationService:
         
         # Add error message if this is an error notification
         if fix_details and "error" in fix_details:
-            error_message = fix_details["error"]
+            error_message = _slack_escape(fix_details["error"])
             blocks.append({
                 "type": "section",
                 "text": {
@@ -1689,6 +1695,7 @@ class NotificationService:
         commit_url: str,
     ) -> bool:
         """Send a confirmation when a fix is committed."""
+        issue_title = _slack_escape(issue_title)
         user = users_store.get_by_id(user_id)
         
         # Get valid token using helper method

@@ -18,7 +18,7 @@ import { toast } from "sonner";
 import {
   getSlackConnectUrl,
   disconnectSlack,
-  exchangeSlackCode,
+  completeSlackLink,
   getUserProfile,
   sendSlackTestMessage,
   type UserProfile,
@@ -60,54 +60,36 @@ export function Settings() {
       .finally(() => setLoadingProfile(false));
   }, []);
 
-  // Handle Slack OAuth callback
+  // Handle Slack OAuth callback: the backend parks the result behind a one-time link that only
+  // this signed-in account can complete (stops someone attaching your Slack to their account).
   useEffect(() => {
-    const isSlackCallback = searchParams.get("slack_callback") === "true";
-    const success = searchParams.get("success") === "true";
-    const code = searchParams.get("code");
-    const state = searchParams.get("state");
-
-    // Backend already processed the callback and redirected with success=true
-    if (isSlackCallback && success && !slackCallbackProcessed.current) {
-      slackCallbackProcessed.current = true;
-
-      // Clear URL params
-      setSearchParams({});
-
-      // Backend already handled the OAuth exchange, just refresh the profile
-      toast.success("Slack connected successfully!");
-      getUserProfile()
-        .then((profile) => {
-          setUserProfile(profile);
-        })
-        .catch((err) => {
-          toast.error(
-            err instanceof Error ? err.message : "Failed to refresh profile",
-          );
-        });
+    if (searchParams.get("slack_callback") !== "true" || slackCallbackProcessed.current) {
+      return;
     }
-    // Legacy: Frontend handles OAuth exchange (if code and state are present)
-    else if (isSlackCallback && code && state && !slackCallbackProcessed.current) {
-      slackCallbackProcessed.current = true;
+    slackCallbackProcessed.current = true;
+    const link = searchParams.get("slack_link");
+    const error = searchParams.get("error");
+    setSearchParams({});
 
-      // Clear URL params
-      setSearchParams({});
-
-      // Exchange code for token
-      exchangeSlackCode(code, state)
-        .then(() => {
-          toast.success("Slack connected successfully!");
-          return getUserProfile();
-        })
-        .then((profile) => {
-          setUserProfile(profile);
-        })
-        .catch((err) => {
-          toast.error(
-            err instanceof Error ? err.message : "Failed to connect Slack",
-          );
-        });
+    if (error === "wrong_workspace") {
+      toast.error("That Slack account belongs to a different workspace than this app's bot.");
+      return;
     }
+    if (!link) {
+      toast.error("Slack connection failed. Please try again.");
+      return;
+    }
+    completeSlackLink(link)
+      .then(() => {
+        toast.success("Slack connected successfully!");
+        return getUserProfile();
+      })
+      .then((profile) => {
+        setUserProfile(profile);
+      })
+      .catch((err) => {
+        toast.error(err instanceof Error ? err.message : "Failed to connect Slack");
+      });
   }, [searchParams, setSearchParams]);
 
   const slackConnected = userProfile?.slack_connected ?? false;
