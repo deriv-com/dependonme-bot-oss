@@ -1,4 +1,4 @@
-# DependOnMe (Open Source)
+# DependOnMe (Open Source Software)
 
 An AI security assistant for GitHub that works through Slack. DependOnMe gathers every security
 alert across an organisation's repositories (vulnerable dependencies, leaked secrets and
