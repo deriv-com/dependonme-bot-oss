@@ -33,7 +33,7 @@ switch on when their settings are filled in, and the backend logs which ones are
 
 ## Requirements
 
-- Python 3.12+ and Node.js 20+ (or Docker)
+- Python 3.12+ and Node.js 24+ (or Docker)
 - A GitHub OAuth app for sign-in, and a GitHub App for org-wide scanning and pull requests
 - A Google Cloud Storage bucket for data files
 - Optional: a Slack app ([manifest](docs/slack-app-manifest.yaml)) and an OpenAI-compatible LLM
