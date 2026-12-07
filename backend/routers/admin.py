@@ -1935,8 +1935,11 @@ async def admin_bulk_dismiss_org_issues(
                 dismissed.append(iid)
             else:
                 failed.append({"issue_id": iid, "error": "GitHub API returned failure"})
-        except Exception as exc:
-            failed.append({"issue_id": iid, "error": str(exc)})
+        except Exception:
+            # The exception text can include upstream URLs and response bodies.
+            # Keep it in the server log and return a generic message to the admin client.
+            logger.exception("Admin bulk dismiss failed for issue %s", iid)
+            failed.append({"issue_id": iid, "error": "Could not dismiss this issue"})
     return {"dismissed": dismissed, "failed": failed}
 
 
