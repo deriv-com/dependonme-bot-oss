@@ -351,6 +351,47 @@ def test_analytics_range_is_clamped(monkeypatch):
     assert seen["range"] == (an.ANALYTICS_START_DATE, date.today())
 
 
+def test_bulk_dismiss_hides_exception_text_from_the_client(monkeypatch):
+    import routers.admin as admin
+
+    repo = {"id": "r1", "owner": "acme", "name": "api", "org_scan_included": True}
+    issue = {
+        "id": "i1",
+        "repository_id": "r1",
+        "status": "open",
+        "ai_dismissable": True,
+        "severity": "low",
+        "ai_dismiss_reason": "false_positive",
+        "type": "dependabot",
+        "github_alert_number": 7,
+    }
+    monkeypatch.setattr(admin, "repositories_store", FakeStore([repo]))
+    monkeypatch.setattr(admin, "security_issues_store", FakeStore([issue]))
+
+    class BoomGitHub:
+        async def get_org_scan_token(self, owner):
+            return "tok"
+
+        async def dismiss_dependabot_alert(self, **kwargs):
+            raise RuntimeError("upstream host db.internal and bucket secret-bucket-name")
+
+    result = asyncio.run(
+        admin.admin_bulk_dismiss_org_issues(
+            "r1",
+            admin.BulkDismissOrgBody(issue_ids=["i1"]),
+            admin_user={"id": "admin"},
+            github_service=BoomGitHub(),
+        )
+    )
+    body = json.dumps(result)
+    assert "db.internal" not in body
+    assert "secret-bucket-name" not in body
+    assert result == {
+        "dismissed": [],
+        "failed": [{"issue_id": "i1", "error": "Could not dismiss this issue"}],
+    }
+
+
 def test_llm_client_does_not_follow_redirects():
     from services import llm_client
 
