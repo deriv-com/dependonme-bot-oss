@@ -14,7 +14,7 @@ COPY . .
 RUN npm run build
 
 # Production stage: nginx as a non-root user, listening on 8080
-FROM nginxinc/nginx-unprivileged:1.28-alpine
+FROM nginxinc/nginx-unprivileged:1.31-alpine
 
 # Copy built assets
 COPY --from=builder /app/dist /usr/share/nginx/html
