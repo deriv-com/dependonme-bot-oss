@@ -44,9 +44,9 @@ on:
           - yarn
           - pnpm
       node_version:
-        description: "Node.js version to use (default: 24.22.3)"
+        description: "Node.js version to use (default: 24.24.0)"
         required: false
-        default: "24.22.3"
+        default: "24.24.0"
         type: string
       pnpm_version:
         description: "pnpm version for pnpm only (e.g. 9 or 9.15.4). If empty, reads \"packageManager\" (pnpm@x.y.z) next to package_json_path; if missing, defaults to 9. Ignored when the root package.json declares pnpm in \"packageManager\"."
